@@ -6,9 +6,6 @@ on:
       - '**/*.py'
       - 'requirements.txt'
   pull_request:
-    paths:
-      - '**/*.py'
-      - 'requirements.txt'
 
 jobs:
   detect-changes:
@@ -22,32 +19,24 @@ jobs:
 
       - name: Detect changed years
         id: filter
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          # Get changed files
-          if [ "${{ github.event_name }}" == "pull_request" ]; then
-            CHANGED_FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.sha }})
+          if [[ -z "$BEFORE" || "$BEFORE" =~ ^0+$ ]]; then
+            changed=$(git ls-files)
           else
-            CHANGED_FILES=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }})
+            changed=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
           fi
 
-          # If it's the first commit, compare with HEAD~1
-          if [ -z "$CHANGED_FILES" ]; then
-            CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD || git ls-files)
+          # A shared dependency or test workflow change affects every year.
+          if grep -Eq '^(requirements\.txt|\.github/workflows/test-solutions\.yml)$' <<< "$changed"; then
+            changed=$(git ls-files -- ':(glob)[0-9][0-9][0-9][0-9]/main.py')
           fi
 
-          echo "Changed files:"
-          echo "$CHANGED_FILES"
-
-          # Extract years from Python files that changed (e.g., 2015/01/main.py -> 2015)
-          YEARS=$(echo "$CHANGED_FILES" | grep '\.py$' | grep -E '^[0-9]{4}/' | cut -d'/' -f1 | sort -u | jq -R -s -c 'split("\n")[:-1]')
-
-          if [ -z "$YEARS" ] || [ "$YEARS" == "[]" ]; then
-            echo "No Python files changed in year directories"
-            echo "years=[]" >> $GITHUB_OUTPUT
-          else
-            echo "Changed years: $YEARS"
-            echo "years=$YEARS" >> $GITHUB_OUTPUT
-          fi
+          years=$(awk -F / '/^[0-9][0-9][0-9][0-9]\/.*\.py$/ { print $1 }' <<< "$changed" |
+            sort -u | jq -Rsc 'split("\n")[:-1]')
+          echo "years=$years" >> "$GITHUB_OUTPUT"
 
   test-year:
     needs: detect-changes
@@ -82,3 +71,22 @@ jobs:
       - name: Check execution status
         if: success()
         run: echo "✅ All solutions for ${{ matrix.year }} executed successfully"
+
+  solutions-ci:
+    if: ${{ always() }}
+    needs: [detect-changes, test-year]
+    runs-on: ubuntu-slim
+    env:
+      DETECTION: ${{ needs.detect-changes.result }}
+      YEARS: ${{ needs.detect-changes.outputs.years }}
+      TESTS: ${{ needs.test-year.result }}
+    steps:
+      - name: Require all applicable tests to pass
+        shell: bash
+        run: |
+          test "$DETECTION" = success
+          if [[ "$YEARS" == '[]' ]]; then
+            test "$TESTS" = skipped
+          else
+            test "$TESTS" = success
+          fi
